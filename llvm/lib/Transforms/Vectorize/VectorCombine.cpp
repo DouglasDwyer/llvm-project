@@ -2053,6 +2053,8 @@ static Align computeAlignmentAfterScalarization(Align VectorAlignment,
 ///        reject unprofitable full overwrites; require simple accesses, a
 ///        common address/block, no memory write in between, and scalarizable
 ///        indices.
+static bool canClampIndex(VectorType *VecTy, Value *Idx);
+
 bool VectorCombine::foldInsertElementsToStores(Instruction &I) {
   // Step 1: The target must support addressing a vector element with a GEP.
   if (!TTI.allowVectorElementIndexingUsingGEP())
@@ -2117,7 +2119,7 @@ bool VectorCombine::foldInsertElementsToStores(Instruction &I) {
   for (auto [InsertVal, Idx] : InsertElements) {
     auto ScalarizableIdx =
         canScalarizeAccess(VecTy, Idx, SQ.getWithInstruction(&I));
-    if (ScalarizableIdx.isUnsafe())
+    if (ScalarizableIdx.isUnsafe() && !canClampIndex(VecTy, Idx))
       return false;
 
     auto GEPIndex =
@@ -2183,22 +2185,26 @@ bool VectorCombine::foldInsertElementsToStores(Instruction &I) {
   if (OldCost <= NewCost)
     return false;
 
-  for (auto [InsertVal, Idx] : InsertElements) {
+  for (auto &[InsertVal, Idx] : InsertElements) {
     auto ScalarizableIdx =
         canScalarizeAccess(VecTy, Idx, SQ.getWithInstruction(&I));
-    assert(!ScalarizableIdx.isUnsafe() && "already checked above");
-
-    if (ScalarizableIdx.isSafeWithFreeze())
+    if (ScalarizableIdx.isUnsafe()) {
+      Builder.SetInsertPoint(SI);
+      Idx = Builder.CreateAnd(
+          Builder.CreateFreeze(Idx),
+          cast<FixedVectorType>(VecTy)->getNumElements() - 1);
+    } else if (ScalarizableIdx.isSafeWithFreeze()) {
       ScalarizableIdx.freeze(Builder, *cast<Instruction>(Idx));
+    }
   }
+  Builder.SetInsertPoint(SI);
 
   Worklist.push(Load);
   StoreInst *LastStore = nullptr;
   for (auto [InsertVal, Idx] : InsertElements) {
     auto ScalarizableIdx =
         canScalarizeAccess(VecTy, Idx, SQ.getWithInstruction(&I));
-    if (ScalarizableIdx.isUnsafe())
-      return false;
+    ScalarizableIdx.discard();
 
     IntegerType *GEPIndexTy =
         getScalarizedGEPIndexInfo(VecTy, Idx, SI->getPointerOperandType(), *DL);
@@ -2223,6 +2229,16 @@ bool VectorCombine::foldInsertElementsToStores(Instruction &I) {
   replaceValue(I, *LastStore);
   eraseInstruction(I);
   return true;
+}
+
+/// An out of range extractelement or insertelement produces poison, so masking
+/// the index is a valid refinement when it cannot be proven in range.
+static bool canClampIndex(VectorType *VecTy, Value *Idx) {
+  auto *FixedTy = dyn_cast<FixedVectorType>(VecTy);
+  return FixedTy && !isa<Constant>(Idx) &&
+         isPowerOf2_32(FixedTy->getNumElements()) &&
+         isUIntN(Idx->getType()->getIntegerBitWidth(),
+                 FixedTy->getNumElements() - 1);
 }
 
 /// Try to scalarize vector loads feeding extractelement or bitcast
@@ -2322,14 +2338,9 @@ bool VectorCombine::scalarizeLoadExtract(LoadInst *LI, VectorType *VecTy,
     auto ScalarIdx = canScalarizeAccess(VecTy, UI->getIndexOperand(),
                                         SQ.getWithInstruction(LI));
     if (ScalarIdx.isUnsafe()) {
-      // An out of bounds extract is poison, so any lane is a valid result. For
-      // an extract in another block, make the index in bounds by freezing and
-      // masking it rather than leave the vector to be spilled.
       Type *IdxTy = UI->getIndexOperand()->getType();
       auto *FixedTy = dyn_cast<FixedVectorType>(VecTy);
-      if (UI->getParent() == LI->getParent() || !FixedTy ||
-          !isPowerOf2_32(FixedTy->getNumElements()) ||
-          !isUIntN(IdxTy->getIntegerBitWidth(), FixedTy->getNumElements() - 1))
+      if (!canClampIndex(VecTy, UI->getIndexOperand()))
         return false;
       NeedClamp.insert(UI);
       ScalarizedCost +=
