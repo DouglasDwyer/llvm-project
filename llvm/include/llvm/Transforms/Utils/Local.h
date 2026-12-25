@@ -586,6 +586,16 @@ struct OverflowTracking {
   LLVM_ABI void applyFlags(Instruction &I);
 };
 
+/// Returns true if \p LI loads a fixed vector that is wider than a register and
+/// is only used by extractelements with non-constant indices.
+///
+/// Such a load can be narrowed to a load of one element as long as it stays
+/// next to its users. Passes should not move it away from them (into a caller,
+/// or out of a loop): the whole vector would then be live across unrelated code,
+/// and extracting one element of it needs a copy of the vector on the stack.
+LLVM_ABI bool isWideVectorLoadForDynamicExtracts(const LoadInst &LI,
+                                                 const TargetTransformInfo &TTI);
+
 } // end namespace llvm
 
 #endif // LLVM_TRANSFORMS_UTILS_LOCAL_H

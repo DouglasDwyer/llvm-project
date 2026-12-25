@@ -28,6 +28,7 @@
 #include "llvm/Analysis/MemoryBuiltins.h"
 #include "llvm/Analysis/MemorySSAUpdater.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Analysis/VectorUtils.h"
 #include "llvm/BinaryFormat/Dwarf.h"
@@ -3900,4 +3901,24 @@ void OverflowTracking::applyFlags(Instruction &I) {
   }
   if (auto *DisjointOp = dyn_cast<PossiblyDisjointInst>(&I))
     DisjointOp->setIsDisjoint(IsDisjoint);
+}
+
+bool llvm::isWideVectorLoadForDynamicExtracts(const LoadInst &LI,
+                                              const TargetTransformInfo &TTI) {
+  auto *VecTy = dyn_cast<FixedVectorType>(LI.getType());
+  if (!VecTy || !LI.isSimple() || LI.use_empty())
+    return false;
+
+  // Elements must be addressable for the load to be narrowed.
+  if (!LI.getDataLayout().typeSizeEqualsStoreSize(VecTy->getElementType()))
+    return false;
+
+  // A vector that fits in one register is cheap to keep live.
+  if (TTI.getNumberOfParts(VecTy) <= 1)
+    return false;
+
+  return all_of(LI.users(), [](const User *U) {
+    auto *Extract = dyn_cast<ExtractElementInst>(U);
+    return Extract && !isa<ConstantInt>(Extract->getIndexOperand());
+  });
 }

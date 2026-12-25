@@ -605,6 +605,20 @@ bool llvm::sinkRegionForLoopNest(DomTreeNode *N, const LICMDependencies &Deps,
 /// order w.r.t the DominatorTree.  This allows us to visit definitions before
 /// uses, allowing us to hoist a loop body in one pass without iteration.
 ///
+/// Returns true if hoisting \p I out of \p L would separate a wide vector load
+/// from extracts that pick a different element on each iteration.
+static bool isNeededByLoopVariantExtracts(const Instruction &I, const Loop *L,
+                                          const TargetTransformInfo &TTI) {
+  auto *LI = dyn_cast<LoadInst>(&I);
+  if (!LI || !isWideVectorLoadForDynamicExtracts(*LI, TTI))
+    return false;
+  return any_of(LI->users(), [L](const User *U) {
+    auto *Extract = cast<ExtractElementInst>(U);
+    return L->contains(Extract) &&
+           !L->isLoopInvariant(Extract->getIndexOperand());
+  });
+}
+
 bool llvm::hoistRegion(DomTreeNode *N, const LICMDependencies &Deps,
                        Loop *CurLoop, SinkAndHoistLICMFlags &Flags,
                        bool LoopNestMode, bool AllowSpeculation) {
@@ -629,6 +643,7 @@ bool llvm::hoistRegion(DomTreeNode *N, const LICMDependencies &Deps,
       // if it is safe to hoist the instruction.
       if (CurLoop->hasLoopInvariantOperands(&I) &&
           canSinkOrHoistInst(I, Deps, CurLoop, true, Flags) &&
+          !isNeededByLoopVariantExtracts(I, CurLoop, Deps.TTI) &&
           isSafeToExecuteUnconditionally(
               I, &Deps.DT, &Deps.TLI, CurLoop, &Deps.SafetyInfo, Deps.ORE,
               Preheader->getTerminator(), &Deps.AC, AllowSpeculation)) {

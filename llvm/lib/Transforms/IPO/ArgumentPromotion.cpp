@@ -520,7 +520,8 @@ static bool isArgUnmodifiedByAllCalls(Argument *Arg,
 static bool findArgParts(Argument *Arg, const DataLayout &DL, AAResults &AAR,
                          unsigned MaxElements, bool IsRecursive,
                          SmallVectorImpl<OffsetAndArgPart> &ArgPartsVec,
-                         FunctionAnalysisManager &FAM) {
+                         FunctionAnalysisManager &FAM,
+                         const TargetTransformInfo &TTI) {
   // Quick exit for unused arguments
   if (Arg->use_empty())
     return true;
@@ -663,6 +664,9 @@ static bool findArgParts(Argument *Arg, const DataLayout &DL, AAResults &AAR,
     }
 
     if (auto *LI = dyn_cast<LoadInst>(V)) {
+      // Promotion would move the load into the callers, away from the extracts.
+      if (isWideVectorLoadForDynamicExtracts(*LI, TTI))
+        return false;
       if (!*HandleEndUser(LI, LI->getType(), /* GuaranteedToExecute */ false))
         return false;
       Loads.push_back(LI);
@@ -888,7 +892,7 @@ static Function *promoteArguments(Function *F, FunctionAnalysisManager &FAM,
     SmallVector<OffsetAndArgPart, 4> ArgParts;
 
     if (findArgParts(PtrArg, DL, AAR, MaxElements, IsRecursive, ArgParts,
-                     FAM)) {
+                     FAM, TTI)) {
       SmallVector<Type *, 4> Types;
       for (const auto &Pair : ArgParts)
         Types.push_back(Pair.second.Ty);
