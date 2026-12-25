@@ -1788,6 +1788,47 @@ static bool isMemModifiedBetween(const VectorizeOptions &Opts,
   return Begin != End && !willNotFreeBetween(&*Begin, &*End);
 }
 
+// Like isMemModifiedBetween, for a \p User in another block than \p Load. Scans
+// every instruction on any path from the load to the user which does not execute
+// the load again. The load must dominate the user.
+static bool isMemModifiedBetweenBlocks(const VectorizeOptions &Opts,
+                                       Instruction *Load, Instruction *User,
+                                       const MemoryLocation &Loc, AAResults &AA,
+                                       const DominatorTree &DT) {
+  BasicBlock *LoadBB = Load->getParent();
+  BasicBlock *UserBB = User->getParent();
+  unsigned NumScanned = 0;
+  auto MayModify = [&](BasicBlock::iterator Begin, BasicBlock::iterator End) {
+    return std::any_of(Begin, End, [&](const Instruction &Instr) {
+      return ++NumScanned > Opts.vector_combine_max_scan_instrs ||
+             isModSet(AA.getModRefInfo(&Instr, Loc));
+    });
+  };
+
+  if (MayModify(std::next(Load->getIterator()), LoadBB->end()) ||
+      MayModify(UserBB->begin(), User->getIterator()))
+    return true;
+
+  // Walk backwards to the load. UserBB is not marked as visited, so that all of
+  // it is scanned if a backedge leads there again.
+  SmallVector<BasicBlock *, 8> Blocks(predecessors(UserBB));
+  SmallPtrSet<BasicBlock *, 8> Visited;
+  while (!Blocks.empty()) {
+    BasicBlock *BB = Blocks.pop_back_val();
+    if (BB == LoadBB || !DT.isReachableFromEntry(BB) ||
+        !Visited.insert(BB).second)
+      continue;
+    if (MayModify(BB->begin(), BB->end()))
+      return true;
+    append_range(Blocks, predecessors(BB));
+  }
+
+  // Freeing is not visible to alias analysis. Some objects, such as a readonly
+  // noalias argument, cannot be freed at all, whatever is called in between.
+  return getUnderlyingObject(Loc.Ptr)->canBeFreed() &&
+         !willNotFreeBetween(Load, User, &DT);
+}
+
 namespace {
 /// Helper class to indicate whether a vector index can be safely scalarized and
 /// if a freeze needs to be inserted.
@@ -2208,8 +2249,16 @@ bool VectorCombine::scalarizeLoad(Instruction &I) {
   // bitcasts) and ensure no memory modifications between the load and
   // its users.
   for (Instruction *UI : LI->users()) {
-    if (UI->getParent() != LI->getParent())
-      return false;
+    // Users in other blocks are only handled for extracts with a variable
+    // index, typically left behind after the load was hoisted out of a loop.
+    // Codegen would otherwise spill the whole vector next to each of them.
+    bool OtherBlock = UI->getParent() != LI->getParent();
+    if (OtherBlock) {
+      auto *EI = dyn_cast<ExtractElementInst>(UI);
+      if (!EI || isa<Constant>(EI->getIndexOperand()) ||
+          !DT.isReachableFromEntry(EI->getParent()))
+        return false;
+    }
 
     // If any user is waiting to be erased, then bail out as this will
     // distort the cost calculation and possibly lead to infinite loops.
@@ -2222,7 +2271,11 @@ bool VectorCombine::scalarizeLoad(Instruction &I) {
       AllBitcasts = false;
 
     // Check if any instruction between the load and the user may modify memory.
-    if (LastCheckedInst->comesBefore(UI)) {
+    if (OtherBlock) {
+      if (isMemModifiedBetweenBlocks(Opts, LI, UI, MemoryLocation::get(LI), AA,
+                                     DT))
+        return false;
+    } else if (LastCheckedInst->comesBefore(UI)) {
       for (Instruction &I :
            make_range(std::next(LI->getIterator()), UI->getIterator())) {
         // Bail out if we reached the check limit or the instruction may write
@@ -2251,6 +2304,7 @@ bool VectorCombine::scalarizeLoadExtract(LoadInst *LI, VectorType *VecTy,
 
   DenseMap<ExtractElementInst *, ScalarizationResult> NeedFreeze;
   DenseMap<ExtractElementInst *, IntegerType *> GEPIndexInfos;
+  SmallPtrSet<ExtractElementInst *, 4> NeedClamp;
   llvm::scope_exit FailureGuard([&]() {
     // If the transform is aborted, discard the ScalarizationResults.
     for (auto &Pair : NeedFreeze)
@@ -2267,8 +2321,20 @@ bool VectorCombine::scalarizeLoadExtract(LoadInst *LI, VectorType *VecTy,
 
     auto ScalarIdx = canScalarizeAccess(VecTy, UI->getIndexOperand(),
                                         SQ.getWithInstruction(LI));
-    if (ScalarIdx.isUnsafe())
-      return false;
+    if (ScalarIdx.isUnsafe()) {
+      // An out of bounds extract is poison, so any lane is a valid result. For
+      // an extract in another block, make the index in bounds by freezing and
+      // masking it rather than leave the vector to be spilled.
+      Type *IdxTy = UI->getIndexOperand()->getType();
+      auto *FixedTy = dyn_cast<FixedVectorType>(VecTy);
+      if (UI->getParent() == LI->getParent() || !FixedTy ||
+          !isPowerOf2_32(FixedTy->getNumElements()) ||
+          !isUIntN(IdxTy->getIntegerBitWidth(), FixedTy->getNumElements() - 1))
+        return false;
+      NeedClamp.insert(UI);
+      ScalarizedCost +=
+          TTI.getArithmeticInstrCost(Instruction::And, IdxTy, CostKind);
+    }
 
     IntegerType *GEPIndex = getScalarizedGEPIndexInfo(
         VecTy, UI->getIndexOperand(), LI->getPointerOperandType(), *DL);
@@ -2325,6 +2391,13 @@ bool VectorCombine::scalarizeLoadExtract(LoadInst *LI, VectorType *VecTy,
       It->second.freeze(Builder, *cast<Instruction>(Idx));
 
     Builder.SetInsertPoint(EI);
+    if (NeedClamp.contains(EI)) {
+      uint64_t NumElements =
+          cast<FixedVectorType>(VecTy)->getNumElements();
+      Value *Frozen = Builder.CreateFreeze(Idx, Idx->getName() + ".frozen");
+      Idx = Builder.CreateAnd(
+          Frozen, ConstantInt::get(Idx->getType(), NumElements - 1));
+    }
     auto It = GEPIndexInfos.find(EI);
     assert(It != GEPIndexInfos.end() &&
            "Missing scalarized GEP index information");
