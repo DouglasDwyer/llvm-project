@@ -24,6 +24,7 @@
 #include "llvm/IR/AttributeMask.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DIBuilder.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/Support/ModRef.h"
 #include "llvm/Transforms/IPO.h"
@@ -97,6 +98,105 @@ static void findReturnsToZap(Function &F,
       if (!isa<UndefValue>(RI->getOperand(0)))
         ReturnsToZap.push_back(RI);
   }
+}
+
+/// Returns true if, whenever \p Cmp executes, execution goes on to reach an
+/// llvm.assume that is immediate UB if \p Cmp is poison. This follows the only
+/// feasible path from \p Cmp.
+static bool isPoisonCmpAssumed(ICmpInst *Cmp, const SCCPSolver &Solver) {
+  SmallPtrSet<const Value *, 8> Poisoned = {Cmp};
+  SmallPtrSet<const BasicBlock *, 8> Visited = {Cmp->getParent()};
+  const Instruction *I = Cmp->getNextNode();
+  for (unsigned Scanned = 0; Scanned != 32; ++Scanned) {
+    if (auto *Assume = dyn_cast<AssumeInst>(I))
+      if (Poisoned.contains(Assume->getArgOperand(0)))
+        return true;
+
+    if (I->isTerminator()) {
+      const BasicBlock *BB = I->getParent();
+      const BasicBlock *Next = nullptr;
+      for (const BasicBlock *Succ : successors(BB)) {
+        if (!Solver.isEdgeFeasible(const_cast<BasicBlock *>(BB),
+                                   const_cast<BasicBlock *>(Succ)))
+          continue;
+        if (Next && Next != Succ)
+          return false;
+        Next = Succ;
+      }
+      if (!Next || !Visited.insert(Next).second)
+        return false;
+      SmallVector<const PHINode *, 4> PoisonedPhis;
+      for (const PHINode &Phi : Next->phis())
+        if (Poisoned.contains(Phi.getIncomingValueForBlock(BB)))
+          PoisonedPhis.push_back(&Phi);
+      Poisoned.insert(PoisonedPhis.begin(), PoisonedPhis.end());
+      I = &*Next->getFirstNonPHIIt();
+      continue;
+    }
+
+    if (!isGuaranteedToTransferExecutionToSuccessor(I))
+      return false;
+    if (any_of(I->operands(), [&](const Use &U) {
+          return Poisoned.contains(U.get()) && propagatesPoison(U);
+        }))
+      Poisoned.insert(I);
+    I = I->getNextNode();
+  }
+  return false;
+}
+
+/// A comparison that feeds llvm.assume carries a range that is lost once the
+/// comparison is folded to a constant. Restate it as an assumption on the
+/// compared value, which has nothing to fold. Must run before any instruction
+/// of \p F is replaced.
+static bool keepAssumedRanges(Function &F, const SCCPSolver &Solver,
+                              AssumptionCache &AC) {
+  struct Kept {
+    ICmpInst *Cmp;
+    Value *X;
+    ConstantRange Range;
+  };
+  SmallVector<Kept, 4> ToKeep;
+  for (BasicBlock &BB : F) {
+    if (!Solver.isBlockExecutable(&BB))
+      continue;
+    for (Instruction &I : BB) {
+      auto *Cmp = dyn_cast<ICmpInst>(&I);
+      if (!Cmp || !Cmp->getType()->isIntegerTy())
+        continue;
+      // Only comparisons that are about to become a constant.
+      const ValueLatticeElement &Result = Solver.getLatticeValueFor(Cmp);
+      if (!SCCPSolver::isConstant(Result))
+        continue;
+      for (Value *X : Cmp->operands()) {
+        if (!isa<Instruction, Argument>(X) || !X->getType()->isIntegerTy())
+          continue;
+        const ValueLatticeElement &LV = Solver.getLatticeValueFor(X);
+        // A range that includes undef is still fine: the value is proven not
+        // to be undef or poison below.
+        if (!LV.isConstantRange(/*UndefAllowed=*/true))
+          continue;
+        const ConstantRange &Range = LV.getConstantRange(/*UndefAllowed=*/true);
+        if (Range.isFullSet() || Range.isEmptySet() || Range.isSingleElement())
+          continue;
+        if (isPoisonCmpAssumed(Cmp, Solver))
+          ToKeep.push_back({Cmp, X, Range});
+      }
+    }
+  }
+
+  for (const Kept &K : ToKeep) {
+    IRBuilder<> Builder(K.Cmp->getContext());
+    Builder.SetInsertPoint(std::next(K.Cmp->getIterator()));
+    Value *Val = K.X;
+    AC.registerAssumption(cast<AssumeInst>(Builder.CreateAssumption(
+        {OperandBundleDef("range",
+                          std::vector<Value *>{
+                              Val, Builder.getInt(K.Range.getLower()),
+                              Builder.getInt(K.Range.getUpper())}),
+         OperandBundleDef("noundef", std::vector<Value *>{Val})})));
+  }
+  return !ToKeep.empty();
 }
 
 static bool runIPSCCP(
@@ -211,6 +311,9 @@ static bool runIPSCCP(
       }
       MadeChanges |= ReplacedPointerArg;
     }
+
+    if (Solver.isBlockExecutable(&F.front()))
+      MadeChanges |= keepAssumedRanges(F, Solver, GetAC(F));
 
     SmallPtrSet<Value *, 32> InsertedValues;
     for (BasicBlock &BB : F) {
