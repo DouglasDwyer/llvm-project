@@ -23,6 +23,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/BlockFrequencyInfo.h"
 #include "llvm/Analysis/BranchProbabilityInfo.h"
 #include "llvm/Analysis/DomTreeUpdater.h"
@@ -137,6 +138,11 @@ STATISTIC(NumRetsDup, "Number of return instructions duplicated");
 STATISTIC(NumDbgValueMoved, "Number of debug value instructions moved");
 STATISTIC(NumSelectsExpanded, "Number of selects turned into branches");
 STATISTIC(NumStoreExtractExposed, "Number of store(extractelement) exposed");
+
+static cl::opt<bool> EnableSpillOnce(
+    "cgp-spill-wide-vector-once", cl::Hidden, cl::init(true),
+    cl::desc("Index wide vectors through one shared stack copy instead of "
+             "letting each variable extract make its own"));
 
 namespace {
 
@@ -275,6 +281,12 @@ private:
 
   void removeAllAssertingVHReferences(Value *V);
   bool eliminateAssumptions(Function &F);
+  bool spillWideVectorsOnce(Function &F);
+  bool needsStackForVariableIndex(Type *Ty) const;
+  AllocaInst *createVectorSlot(Function &F, FixedVectorType *VecTy);
+  Value *createElementPtr(IRBuilderBase &B, AllocaInst *Slot,
+                          FixedVectorType *VecTy, Value *Idx,
+                          AssumptionCache &AC, Instruction *CtxI);
   bool eliminateFallThrough(Function &F);
   bool eliminateMostlyEmptyBlocks(Function &F, bool &ResetLI);
   BasicBlock *findDestBlockOfMergeableEmptyBlock(BasicBlock *BB);
@@ -445,6 +457,140 @@ bool CodeGenPrepare::run(Function &F, FunctionAnalysisManager &AM) {
   return _run(F);
 }
 
+/// Returns true if a variable index into \p Ty is lowered through memory
+/// because the vector does not fit in one register.
+bool CodeGenPrepare::needsStackForVariableIndex(Type *Ty) const {
+  auto *VecTy = dyn_cast<FixedVectorType>(Ty);
+  if (!VecTy)
+    return false;
+  // Lane I must be at byte offset I * sizeof(element) in memory.
+  Type *EltTy = VecTy->getElementType();
+  if (DL->getTypeSizeInBits(EltTy) != DL->getTypeAllocSizeInBits(EltTy))
+    return false;
+  return !TLI->isTypeLegal(TLI->getValueType(*DL, VecTy));
+}
+
+AllocaInst *CodeGenPrepare::createVectorSlot(Function &F,
+                                             FixedVectorType *VecTy) {
+  // Align for the registers the vector is split into. Using the alignment of
+  // the whole vector would force the stack to be realigned.
+  MVT RegVT =
+      TLI->getRegisterType(F.getContext(), TLI->getValueType(*DL, VecTy));
+  Align SlotAlign(PowerOf2Ceil(RegVT.getStoreSize().getFixedValue()));
+  SlotAlign = std::min(SlotAlign, DL->getPrefTypeAlign(VecTy));
+  return new AllocaInst(VecTy, DL->getAllocaAddrSpace(), nullptr, SlotAlign,
+                        "vec.spill", F.getEntryBlock().begin());
+}
+
+Value *CodeGenPrepare::createElementPtr(IRBuilderBase &B, AllocaInst *Slot,
+                                        FixedVectorType *VecTy, Value *Idx,
+                                        AssumptionCache &AC,
+                                        Instruction *CtxI) {
+  unsigned NumElts = VecTy->getNumElements();
+  Type *IndexTy = DL->getIndexType(Slot->getType());
+  SimplifyQuery SQ(*DL, &getDT(), &AC, CtxI);
+  bool InRange =
+      isGuaranteedNotToBeUndefOrPoison(Idx, &AC, CtxI, &getDT()) &&
+      computeConstantRange(Idx, /*ForSigned=*/false, SQ)
+          .getUnsignedMax()
+          .ult(NumElts);
+  // An out of range extract gives poison, but an out of range memory
+  // access is undefined, so the index must be bounded.
+  if (!InRange)
+    Idx = B.CreateFreeze(Idx);
+  Idx = B.CreateZExtOrTrunc(Idx, IndexTy);
+  if (!InRange) {
+    Value *Max = ConstantInt::get(IndexTy, NumElts - 1);
+    Idx = isPowerOf2_32(NumElts)
+              ? B.CreateAnd(Idx, Max)
+              : B.CreateBinaryIntrinsic(Intrinsic::umin, Idx, Max);
+  }
+  return B.CreateInBoundsGEP(VecTy->getElementType(), Slot, Idx);
+}
+
+/// SelectionDAG lowers a variable extractelement on a vector
+/// wider than a register by storing the whole vector to a fresh stack slot next
+/// to that instruction. It works one block at a time, so a vector defined
+/// outside a loop is stored again on every iteration. Store it once instead.
+bool CodeGenPrepare::spillWideVectorsOnce(Function &F) {
+  bool Changed = false;
+  AssumptionCache AC(F);
+
+  // Share one copy between all variable extracts of a vector. insertelement is
+  // left alone: it creates a new vector, so a copy cannot be shared.
+  MapVector<Value *, SmallVector<ExtractElementInst *, 4>> Extracts;
+  for (BasicBlock &BB : F) {
+    if (!getDT().isReachableFromEntry(&BB))
+      continue;
+    for (Instruction &I : BB)
+      if (auto *EE = dyn_cast<ExtractElementInst>(&I))
+        if (!isa<ConstantInt>(EE->getIndexOperand()) &&
+            !isa<Constant>(EE->getVectorOperand()) &&
+            needsStackForVariableIndex(EE->getVectorOperandType()))
+          Extracts[EE->getVectorOperand()].push_back(EE);
+  }
+
+  for (auto &[Vec, Users] : Extracts) {
+    auto *Def = dyn_cast<Instruction>(Vec);
+    BasicBlock *DefBB = Def ? Def->getParent() : &F.getEntryBlock();
+    // Next to the definition, one extract costs no more than a shared copy, and
+    // extracts of a load can be narrowed by SelectionDAG.
+    if ((Users.size() == 1 || isa<LoadInst>(Vec)) &&
+        all_of(Users, [&](auto *EE) { return EE->getParent() == DefBB; }))
+      continue;
+
+    // Store where all extracts are dominated, so that paths without an extract
+    // do not pay for it, but never inside a loop the definition is not in.
+    BasicBlock *StoreBB = Users.front()->getParent();
+    for (ExtractElementInst *EE : Users)
+      StoreBB = getDT().findNearestCommonDominator(StoreBB, EE->getParent());
+    while (StoreBB != DefBB &&
+           (LI->getLoopDepth(StoreBB) > LI->getLoopDepth(DefBB) ||
+            StoreBB->getFirstInsertionPt() == StoreBB->end()))
+      StoreBB = getDT().getNode(StoreBB)->getIDom()->getBlock();
+
+    BasicBlock::iterator StorePt;
+    if (StoreBB != DefBB) {
+      StorePt = StoreBB->getTerminator()->getIterator();
+      for (Instruction &I : *StoreBB)
+        if (auto *EE = dyn_cast<ExtractElementInst>(&I);
+            EE && is_contained(Users, EE)) {
+          StorePt = EE->getIterator();
+          break;
+        }
+    } else if (Def) {
+      std::optional<BasicBlock::iterator> AfterDef =
+          Def->getInsertionPointAfterDef();
+      if (!AfterDef)
+        continue;
+      StorePt = *AfterDef;
+    } else {
+      StorePt = DefBB->getFirstNonPHIOrAlloca();
+    }
+
+    auto *VecTy = cast<FixedVectorType>(Vec->getType());
+    AllocaInst *Slot = createVectorSlot(F, VecTy);
+    IRBuilder<> B(*F.getParent());
+    B.SetInsertPoint(StorePt);
+    B.CreateAlignedStore(Vec, Slot, Slot->getAlign());
+    Align EltAlign = commonAlignment(
+        Slot->getAlign(),
+        DL->getTypeStoreSize(VecTy->getElementType()).getFixedValue());
+    for (ExtractElementInst *EE : Users) {
+      B.SetInsertPoint(EE);
+      Value *Ptr =
+          createElementPtr(B, Slot, VecTy, EE->getIndexOperand(), AC, EE);
+      Value *Elt =
+          B.CreateAlignedLoad(VecTy->getElementType(), Ptr, EltAlign);
+      Elt->takeName(EE);
+      EE->replaceAllUsesWith(Elt);
+      EE->eraseFromParent();
+    }
+    Changed = true;
+  }
+  return Changed;
+}
+
 bool CodeGenPrepare::_run(Function &F) {
   bool EverMadeChange = false;
 
@@ -487,6 +633,10 @@ bool CodeGenPrepare::_run(Function &F) {
       BB = Next;
     }
   }
+
+  // Do this while assumptions can still prove that indices are in range.
+  if (EnableSpillOnce)
+    EverMadeChange |= spillWideVectorsOnce(F);
 
   // Get rid of @llvm.assume builtins before attempting to eliminate empty
   // blocks, since there might be blocks that only contain @llvm.assume calls
