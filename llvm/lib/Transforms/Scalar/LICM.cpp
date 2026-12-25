@@ -600,11 +600,6 @@ bool llvm::sinkRegionForLoopNest(DomTreeNode *N, const LICMDependencies &Deps,
   return Changed;
 }
 
-/// Walk the specified region of the CFG (defined by all blocks dominated by
-/// the specified block, and that are in the current loop) in depth first
-/// order w.r.t the DominatorTree.  This allows us to visit definitions before
-/// uses, allowing us to hoist a loop body in one pass without iteration.
-///
 /// Returns true if hoisting \p I out of \p L would separate a wide vector load
 /// from extracts that pick a different element on each iteration.
 static bool isNeededByLoopVariantExtracts(const Instruction &I, const Loop *L,
@@ -619,6 +614,11 @@ static bool isNeededByLoopVariantExtracts(const Instruction &I, const Loop *L,
   });
 }
 
+/// Walk the specified region of the CFG (defined by all blocks dominated by
+/// the specified block, and that are in the current loop) in depth first
+/// order w.r.t the DominatorTree.  This allows us to visit definitions before
+/// uses, allowing us to hoist a loop body in one pass without iteration.
+///
 bool llvm::hoistRegion(DomTreeNode *N, const LICMDependencies &Deps,
                        Loop *CurLoop, SinkAndHoistLICMFlags &Flags,
                        bool LoopNestMode, bool AllowSpeculation) {
