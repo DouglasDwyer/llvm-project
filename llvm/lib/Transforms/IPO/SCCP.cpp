@@ -23,6 +23,7 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/AttributeMask.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/DIBuilder.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/Support/ModRef.h"
@@ -97,6 +98,68 @@ static void findReturnsToZap(Function &F,
       if (!isa<UndefValue>(RI->getOperand(0)))
         ReturnsToZap.push_back(RI);
   }
+}
+
+/// True if every return of \p F puts a value that is neither undef nor poison in
+/// field \p Idx of the returned struct.
+static bool isReturnedFieldDefined(Function &F, unsigned Idx,
+                                   AssumptionCache &AC, DominatorTree &DT) {
+  for (BasicBlock &BB : F) {
+    auto *RI = dyn_cast<ReturnInst>(BB.getTerminator());
+    if (!RI)
+      continue;
+    Value *Field = FindInsertedValue(RI->getReturnValue(), Idx);
+    if (!Field || !isGuaranteedNotToBeUndefOrPoison(Field, &AC, RI, &DT))
+      return false;
+  }
+  return true;
+}
+
+/// A range can be recorded on a returned value with an attribute, but not on
+/// one field of a returned struct, so the knowledge is lost when this pass ends.
+/// State it with assumptions where the field is extracted instead.
+static bool assumeReturnedFieldRanges(
+    Function &F, SCCPSolver &Solver,
+    std::function<AssumptionCache &(Function &)> GetAC,
+    std::function<DominatorTree &(Function &)> GetDT) {
+  SmallVector<std::pair<ExtractValueInst *, ConstantRange>, 8> Worklist;
+  for (BasicBlock &BB : F) {
+    if (!Solver.isBlockExecutable(&BB))
+      continue;
+    for (Instruction &I : BB) {
+      auto *EV = dyn_cast<ExtractValueInst>(&I);
+      if (!EV || EV->getNumIndices() != 1 || !EV->getType()->isIntegerTy() ||
+          EV->use_empty() || any_of(EV->users(), IsaPred<AssumeInst>))
+        continue;
+      auto *CB = dyn_cast<CallInst>(EV->getAggregateOperand());
+      Function *Callee = CB ? CB->getCalledFunction() : nullptr;
+      if (!Callee || !Callee->hasExactDefinition() || CB->isMustTailCall() ||
+          !Callee->getReturnType()->isStructTy())
+        continue;
+      const ValueLatticeElement &LV = Solver.getLatticeValueFor(EV);
+      if (!LV.isConstantRange(/*UndefAllowed=*/false))
+        continue;
+      ConstantRange CR = LV.getConstantRange();
+      if (CR.isFullSet() || CR.isSingleElement() ||
+          !isReturnedFieldDefined(*Callee, EV->getIndices()[0], GetAC(*Callee),
+                                  GetDT(*Callee)))
+        continue;
+      Worklist.emplace_back(EV, CR);
+    }
+  }
+
+  for (auto &[EV, CR] : Worklist) {
+    IRBuilder<> Builder(EV->getContext());
+    Builder.SetInsertPoint(std::next(EV->getIterator()));
+    AssumptionCache &AC = GetAC(F);
+    AC.registerAssumption(
+        cast<AssumeInst>(Builder.CreateRangeAssumption(EV, CR)));
+    Value *Args[] = {EV};
+    OperandBundleDef NoUndef("noundef", ArrayRef<Value *>(Args));
+    AC.registerAssumption(
+        cast<AssumeInst>(Builder.CreateAssumption({NoUndef})));
+  }
+  return !Worklist.empty();
 }
 
 static bool runIPSCCP(
@@ -254,6 +317,10 @@ static bool runIPSCCP(
 
     Solver.removeSSACopies(F);
   }
+
+  for (Function &F : M)
+    if (!F.isDeclaration())
+      MadeChanges |= assumeReturnedFieldRanges(F, Solver, GetAC, GetDT);
 
   // If we inferred constant or undef return values for a function, we replaced
   // all call uses with the inferred value.  This means we don't need to bother
