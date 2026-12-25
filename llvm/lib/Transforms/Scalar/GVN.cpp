@@ -43,6 +43,7 @@
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/Analysis/PHITransAddr.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/BasicBlock.h"
@@ -272,6 +273,7 @@ private:
   MemoryDependenceResults *MD = nullptr;
   DominatorTree *DT = nullptr;
   const TargetLibraryInfo *TLI = nullptr;
+  const TargetTransformInfo *TTI = nullptr;
   AssumptionCache *AC = nullptr;
   SetVector<BasicBlock *> DeadBlocks;
   OptimizationRemarkEmitter *ORE = nullptr;
@@ -301,7 +303,8 @@ private:
   bool run(Function &F, AssumptionCache &RunAC, DominatorTree &RunDT,
            const TargetLibraryInfo &RunTLI, AAResults &RunAA,
            MemoryDependenceResults *RunMD, LoopInfo &LI,
-           OptimizationRemarkEmitter *ORE, MemorySSA *MSSA = nullptr);
+           OptimizationRemarkEmitter *ORE, const TargetTransformInfo &RunTTI,
+           MemorySSA *MSSA = nullptr);
 
   // List of critical edges to be split between iterations.
   SmallVector<std::pair<Instruction *, unsigned>, 4> ToSplit;
@@ -1212,7 +1215,8 @@ PreservedAnalyses GVNPass::run(Function &F, FunctionAnalysisManager &AM) {
     MSSA = &AM.getResult<MemorySSAAnalysis>(F);
   }
   auto &ORE = AM.getResult<OptimizationRemarkEmitterAnalysis>(F);
-  bool Changed = Impl->run(F, AC, DT, TLI, AA, MemDep, LI, &ORE,
+  auto &TTI = AM.getResult<TargetIRAnalysis>(F);
+  bool Changed = Impl->run(F, AC, DT, TLI, AA, MemDep, LI, &ORE, TTI,
                            MSSA ? &MSSA->getMSSA() : nullptr);
   if (!Changed)
     return PreservedAnalyses::all();
@@ -2513,6 +2517,9 @@ bool GVNPassImpl::processNonLocalLoad(LoadInst *Load,
   }
 
   // Step 3: Eliminate partial redundancy.
+  // PRE moves the load into a predecessor, away from its users.
+  if (isWideVectorLoadForDynamicExtracts(*Load, *TTI))
+    return Changed;
   if (!isLoadPREEnabled())
     return Changed;
   if (!isLoadInLoopPREEnabled() && LI->getLoopFor(Load->getParent()))
@@ -3976,7 +3983,8 @@ bool GVNPassImpl::processInstruction(Instruction *I) {
 bool GVNPassImpl::run(Function &F, AssumptionCache &RunAC, DominatorTree &RunDT,
                       const TargetLibraryInfo &RunTLI, AAResults &RunAA,
                       MemoryDependenceResults *RunMD, LoopInfo &LI,
-                      OptimizationRemarkEmitter *RunORE, MemorySSA *MSSA) {
+                      OptimizationRemarkEmitter *RunORE,
+                      const TargetTransformInfo &RunTTI, MemorySSA *MSSA) {
   // MemDep and MemorySSA are mutually exclusive. isMemDepEnabled() silently
   // lets MemorySSA win for the common single-flag case, but an explicit
   // request for both via -enable-gvn-{memdep,memoryssa} is a contradiction we
@@ -3990,6 +3998,7 @@ bool GVNPassImpl::run(Function &F, AssumptionCache &RunAC, DominatorTree &RunDT,
   DT = &RunDT;
   VN.setDomTree(DT);
   TLI = &RunTLI;
+  TTI = &RunTTI;
   AA = &RunAA;
   VN.setAliasAnalysis(&RunAA);
   MD = RunMD;
@@ -4552,6 +4561,7 @@ public:
         &getAnalysis<MemoryDependenceWrapperPass>().getMemDep(),
         getAnalysis<LoopInfoWrapperPass>().getLoopInfo(),
         &getAnalysis<OptimizationRemarkEmitterWrapperPass>().getORE(),
+        getAnalysis<TargetTransformInfoWrapperPass>().getTTI(F),
         MSSAWP ? &MSSAWP->getMSSA() : nullptr);
   }
 
@@ -4559,6 +4569,7 @@ public:
     AU.addRequired<AssumptionCacheTracker>();
     AU.addRequired<DominatorTreeWrapperPass>();
     AU.addRequired<TargetLibraryInfoWrapperPass>();
+    AU.addRequired<TargetTransformInfoWrapperPass>();
     AU.addRequired<LoopInfoWrapperPass>();
     AU.addRequired<MemoryDependenceWrapperPass>();
     AU.addRequired<AAResultsWrapperPass>();
@@ -4581,6 +4592,7 @@ INITIALIZE_PASS_DEPENDENCY(AssumptionCacheTracker)
 INITIALIZE_PASS_DEPENDENCY(MemoryDependenceWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(DominatorTreeWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(TargetLibraryInfoWrapperPass)
+INITIALIZE_PASS_DEPENDENCY(TargetTransformInfoWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(AAResultsWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(GlobalsAAWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(OptimizationRemarkEmitterWrapperPass)
