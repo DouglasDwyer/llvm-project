@@ -34,6 +34,7 @@ class AAResults;
 class AllocaInst;
 class AssumptionCache;
 class BasicBlock;
+class BatchAAResults;
 class CallBase;
 class CallInst;
 class CondBrInst;
@@ -45,6 +46,7 @@ class Instruction;
 class InvokeInst;
 class LoadInst;
 class MDNode;
+class MemoryLocation;
 class MemorySSAUpdater;
 class PHINode;
 class StoreInst;
@@ -585,6 +587,18 @@ struct OverflowTracking {
   /// Apply the no-wrap flags to \p I if applicable.
   LLVM_ABI void applyFlags(Instruction &I);
 };
+
+/// Returns true if nothing on any path from \p FirstI to just before
+/// \p SecondI may write \p Loc. \p FirstI must dominate \p SecondI. Paths which
+/// go around a loop containing \p SecondI without passing \p FirstI are
+/// included; \p IgnoreEnd says whether to skip \p SecondI itself on those.
+/// Gives up after \p ScanLimit instructions. With \p CheckFree, \p Loc must not
+/// be freed on the way either.
+LLVM_ABI bool
+isMemoryNotModifiedBetween(Instruction *FirstI, Instruction *SecondI,
+                           const MemoryLocation &Loc, BatchAAResults &AA,
+                           const DominatorTree *DT, bool IgnoreEnd,
+                           unsigned ScanLimit = ~0u, bool CheckFree = false);
 
 } // end namespace llvm
 

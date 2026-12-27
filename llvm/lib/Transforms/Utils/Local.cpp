@@ -21,12 +21,15 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/AssumeBundleQueries.h"
 #include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/DomTreeUpdater.h"
 #include "llvm/Analysis/InstructionSimplify.h"
 #include "llvm/Analysis/MemoryBuiltins.h"
+#include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/MemorySSAUpdater.h"
+#include "llvm/Analysis/PHITransAddr.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Analysis/VectorUtils.h"
@@ -3900,4 +3903,98 @@ void OverflowTracking::applyFlags(Instruction &I) {
   }
   if (auto *DisjointOp = dyn_cast<PossiblyDisjointInst>(&I))
     DisjointOp->setIsDisjoint(IsDisjoint);
+}
+
+/// Returns true if \p I may free memory, including through synchronization.
+static bool mayFreeMemory(const Instruction &I) {
+  if (const auto *CB = dyn_cast<CallBase>(&I))
+    return !CB->hasFnAttr(Attribute::NoFree);
+  return I.maySynchronize();
+}
+
+bool llvm::isMemoryNotModifiedBetween(Instruction *FirstI, Instruction *SecondI,
+                                      const MemoryLocation &MemLoc,
+                                      BatchAAResults &AA,
+                                      const DominatorTree *DT, bool IgnoreEnd,
+                                      unsigned ScanLimit, bool CheckFree) {
+  // Do a backwards scan through the CFG from SecondI to FirstI. Look for
+  // instructions which can modify the memory location accessed by SecondI.
+  //
+  // While doing the walk keep track of the address to check. It might be
+  // different in different basic blocks due to PHI translation.
+  using BlockAddressPair = std::pair<BasicBlock *, PHITransAddr>;
+  SmallVector<BlockAddressPair, 16> WorkList;
+  // Keep track of the address we visited each block with. Bail out if we
+  // visit a block with different addresses.
+  DenseMap<BasicBlock *, Value *> Visited;
+
+  BasicBlock::iterator FirstBBI(FirstI);
+  ++FirstBBI;
+  BasicBlock::iterator SecondBBI(SecondI);
+  BasicBlock *FirstBB = FirstI->getParent();
+  BasicBlock *SecondBB = SecondI->getParent();
+  auto *MemLocPtr = const_cast<Value *>(MemLoc.Ptr);
+
+  // Start checking the SecondBB.
+  WorkList.push_back(std::make_pair(
+      SecondBB, PHITransAddr(MemLocPtr, FirstI->getDataLayout(), nullptr)));
+  bool isFirstBlock = true;
+
+  // Check all blocks going backward until we reach the FirstBB.
+  while (!WorkList.empty()) {
+    BlockAddressPair Current = WorkList.pop_back_val();
+    BasicBlock *B = Current.first;
+    PHITransAddr &Addr = Current.second;
+    Value *Ptr = Addr.getAddr();
+
+    // Ignore instructions before FirstI if this is the FirstBB.
+    BasicBlock::iterator BI = (B == FirstBB ? FirstBBI : B->begin());
+
+    BasicBlock::iterator EI;
+    if (isFirstBlock) {
+      // Ignore instructions after SecondI if this is the first visit of
+      // SecondBB.
+      assert(B == SecondBB && "first block is not the store block");
+      EI = SecondBBI;
+      isFirstBlock = false;
+    } else {
+      // It's not SecondBB or (in case of a loop) the second visit of SecondBB.
+      // In this case we also have to look at instructions after SecondI.
+      EI = B->end();
+    }
+    for (; BI != EI; ++BI) {
+      Instruction *I = &*BI;
+      if (ScanLimit-- == 0 || (CheckFree && mayFreeMemory(*I)))
+        return false;
+      if (I->mayWriteToMemory() && !(IgnoreEnd && I == SecondI))
+        if (isModSet(AA.getModRefInfo(I, MemLoc.getWithNewPtr(Ptr))))
+          return false;
+    }
+    if (B != FirstBB) {
+      assert(
+          B != &FirstBB->getParent()->getEntryBlock() &&
+          "Should not hit the entry block because SI must be dominated by LI");
+      for (BasicBlock *Pred : predecessors(B)) {
+        PHITransAddr PredAddr = Addr;
+        if (PredAddr.needsPHITranslationFromBlock(B)) {
+          if (!PredAddr.isPotentiallyPHITranslatable())
+            return false;
+          if (!PredAddr.translateValue(B, Pred, DT, false))
+            return false;
+        }
+        Value *TranslatedPtr = PredAddr.getAddr();
+        auto Inserted = Visited.insert(std::make_pair(Pred, TranslatedPtr));
+        if (!Inserted.second) {
+          // We already visited this block before. If it was with a different
+          // address - bail out!
+          if (TranslatedPtr != Inserted.first->second)
+            return false;
+          // ... otherwise just skip it.
+          continue;
+        }
+        WorkList.push_back(std::make_pair(Pred, PredAddr));
+      }
+    }
+  }
+  return true;
 }
