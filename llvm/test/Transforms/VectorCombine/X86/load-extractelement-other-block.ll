@@ -397,3 +397,33 @@ entry:
   %e = extractelement <64 x i32> %v, i32 %idx
   ret i32 %e
 }
+
+declare noundef i32 @next_index() nofree memory(inaccessiblemem: readwrite)
+declare void @consume(i32) nofree memory(inaccessiblemem: readwrite)
+
+; The load may not be moved to where the index becomes available: the store
+; there writes the memory, and runs before the next iteration.
+define void @written_after_index_in_loop(ptr %p) {
+; CHECK-LABEL: define void @written_after_index_in_loop(
+; CHECK-SAME: ptr [[P:%.*]]) #[[ATTR0]] {
+; CHECK-NEXT:  [[ENTRY:.*:]]
+; CHECK-NEXT:    [[V:%.*]] = load <64 x i32>, ptr [[P]], align 4
+; CHECK-NEXT:    br label %[[LOOP:.*]]
+; CHECK:       [[LOOP]]:
+; CHECK-NEXT:    [[IDX:%.*]] = call i32 @next_index()
+; CHECK-NEXT:    store i32 0, ptr [[P]], align 4
+; CHECK-NEXT:    [[E:%.*]] = extractelement <64 x i32> [[V]], i32 [[IDX]]
+; CHECK-NEXT:    call void @consume(i32 [[E]])
+; CHECK-NEXT:    br label %[[LOOP]]
+;
+entry:
+  %v = load <64 x i32>, ptr %p, align 4
+  br label %loop
+
+loop:
+  %idx = call i32 @next_index()
+  store i32 0, ptr %p, align 4
+  %e = extractelement <64 x i32> %v, i32 %idx
+  call void @consume(i32 %e)
+  br label %loop
+}

@@ -2226,45 +2226,6 @@ static Value *makeIndexInBounds(FixedVectorType *VecTy, Value *Idx,
   return Builder.CreateBinaryIntrinsic(Intrinsic::umin, Frozen, Max);
 }
 
-/// Returns true if \p I may free memory, including through synchronization.
-static bool mayFreeMemory(const Instruction &I) {
-  if (const auto *CB = dyn_cast<CallBase>(&I))
-    return !CB->hasFnAttr(Attribute::NoFree);
-  return I.maySynchronize();
-}
-
-/// Returns true if nothing on any path from \p Start to just before \p End,
-/// which \p Start dominates, may write or free \p Loc. Paths which go around a
-/// loop containing \p End without passing \p Start are included.
-static bool isUnmodifiedBetween(AAResults &AA, const MemoryLocation &Loc,
-                                const Instruction *Start,
-                                const Instruction *End, unsigned Budget) {
-  BatchAAResults BatchAA(AA);
-  BatchAA.enableCrossIterationMode();
-  // Alias analysis does not report every free of the memory.
-  bool CanBeFreed = getUnderlyingObject(Loc.Ptr)->canBeFreed();
-  SmallVector<std::pair<const BasicBlock *, BasicBlock::const_iterator>>
-      Worklist = {{End->getParent(), End->getIterator()}};
-  SmallPtrSet<const BasicBlock *, 16> Visited;
-  while (!Worklist.empty()) {
-    auto [BB, It] = Worklist.pop_back_val();
-    bool ReachedStart = false;
-    while (!ReachedStart && It != BB->begin()) {
-      const Instruction &I = *--It;
-      ReachedStart = &I == Start;
-      if (!ReachedStart &&
-          (!Budget-- || (CanBeFreed && mayFreeMemory(I)) ||
-           (I.mayWriteToMemory() && isModSet(BatchAA.getModRefInfo(&I, Loc)))))
-        return false;
-    }
-    if (!ReachedStart)
-      for (const BasicBlock *Pred : predecessors(BB))
-        if (Visited.insert(Pred).second)
-          Worklist.push_back({Pred, Pred->end()});
-  }
-  return true;
-}
-
 /// Store the elements inserted at a variable index into a split vector one by
 /// one, over the vector they were inserted into.
 ///
@@ -2320,9 +2281,14 @@ bool VectorCombine::scalarizeSplitLoad(Instruction &I) {
   Type *ElemTy = VecTy->getElementType();
   Value *Ptr = LI->getPointerOperand();
   MemoryLocation Loc = MemoryLocation::get(LI);
-  auto IsUnmodifiedUpTo = [&](const Instruction *End) {
-    return isUnmodifiedBetween(AA, Loc, LI, End,
-                               Opts.vector_combine_max_cross_block_scan_instrs);
+  bool CanBeFreed = getUnderlyingObject(Ptr)->canBeFreed();
+  auto IsUnmodifiedUpTo = [&](Instruction *End) {
+    BatchAAResults BatchAA(AA);
+    BatchAA.enableCrossIterationMode();
+    // End may write the memory itself, before a later run of the new load.
+    return isMemoryNotModifiedBetween(
+        LI, End, Loc, BatchAA, &DT, /*IgnoreEnd=*/false,
+        Opts.vector_combine_max_cross_block_scan_instrs, CanBeFreed);
   };
 
   bool Changed = false;
